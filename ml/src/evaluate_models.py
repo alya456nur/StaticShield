@@ -6,6 +6,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
 
 from sklearn.metrics import (
     accuracy_score,
@@ -13,6 +14,7 @@ from sklearn.metrics import (
     recall_score,
     f1_score,
     roc_auc_score,
+    roc_curve,
     confusion_matrix,
     classification_report
 )
@@ -94,6 +96,99 @@ def evaluate_model(name, model, X_test, y_test):
     return results
 
 
+def generate_roc_curve(
+    rf_model,
+    lgbm_model,
+    X_test,
+    y_test,
+    result_dir
+):
+    """
+    Generate a combined ROC curve for
+    Random Forest and LightGBM.
+    """
+
+    # Get predicted probabilities
+    rf_probabilities = rf_model.predict_proba(X_test)[:, 1]
+
+    lgbm_probabilities = lgbm_model.predict_proba(X_test)[:, 1]
+
+    # Calculate ROC curve values
+    rf_fpr, rf_tpr, _ = roc_curve(
+        y_test,
+        rf_probabilities
+    )
+
+    lgbm_fpr, lgbm_tpr, _ = roc_curve(
+        y_test,
+        lgbm_probabilities
+    )
+
+    # Calculate AUC
+    rf_auc = roc_auc_score(
+        y_test,
+        rf_probabilities
+    )
+
+    lgbm_auc = roc_auc_score(
+        y_test,
+        lgbm_probabilities
+    )
+
+    # Create ROC curve
+    plt.figure(figsize=(9, 7))
+
+    plt.plot(
+        rf_fpr,
+        rf_tpr,
+        label=f"Random Forest (AUC = {rf_auc:.4f})",
+        linewidth=2
+    )
+
+    plt.plot(
+        lgbm_fpr,
+        lgbm_tpr,
+        label=f"LightGBM (AUC = {lgbm_auc:.4f})",
+        linewidth=2
+    )
+
+    # Random classifier reference line
+    plt.plot(
+        [0, 1],
+        [0, 1],
+        linestyle="--",
+        label="Random Classifier"
+    )
+
+    plt.xlabel("False Positive Rate")
+    plt.ylabel("True Positive Rate")
+
+    plt.title(
+        "ROC Curve Comparison: Random Forest vs LightGBM"
+    )
+
+    plt.legend(loc="lower right")
+    plt.grid(alpha=0.3)
+
+    plt.tight_layout()
+
+    # Save ROC curve
+    output_file = result_dir / "roc_curve_comparison.png"
+
+    plt.savefig(
+        output_file,
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.close()
+
+    print("\nROC Curve Generated Successfully!")
+    print(f"Random Forest AUC: {rf_auc:.4f}")
+    print(f"LightGBM AUC:      {lgbm_auc:.4f}")
+    print(f"ROC curve saved to: {output_file}")
+
+
 def main():
     print("=" * 55)
     print("EMBER MALWARE DETECTION - FINAL TEST EVALUATION")
@@ -129,6 +224,15 @@ def main():
 
     results.append(
         evaluate_model("LightGBM", lgbm_model, X_test, y_test)
+    )
+
+    # Generate combined ROC curve
+    generate_roc_curve(
+        rf_model,
+        lgbm_model,
+        X_test,
+        y_test,
+        RESULT_DIR
     )
 
     # Save comparison
