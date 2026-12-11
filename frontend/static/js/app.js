@@ -1,5 +1,93 @@
 const DB_KEY = "malwareDetectionHistory_v1";
 
+// --------------------------------------------------
+// NETWORK AND ERROR HANDLING
+// --------------------------------------------------
+
+function getFriendlyError(error) {
+  const code = error?.code || "";
+
+  if (!navigator.onLine) {
+    return "No internet connection. Please check your network and try again.";
+  }
+
+  if (code === "storage/retry-limit-exceeded") {
+    return "File upload failed because the network connection was interrupted. Please try again.";
+  }
+
+  if (code === "storage/canceled") {
+    return "File upload was cancelled or interrupted. Please try again.";
+  }
+
+  if (code === "storage/unauthorized" || code === "storage/unauthenticated") {
+    return "Unable to access file storage. Please refresh the page and try again.";
+  }
+
+  if (code === "auth/network-request-failed") {
+    return "Unable to connect to Firebase authentication. Please check your connection and try again.";
+  }
+
+  if (error?.name === "AbortError") {
+    return "The scanning request timed out. Please try again.";
+  }
+
+  if (error?.name === "TypeError") {
+    return "Unable to connect to the scanning server. Please check your connection and try again.";
+  }
+
+  return error?.message || "An unexpected error occurred. Please try again.";
+}
+
+function waitForFirebase(timeoutMs = 15000) {
+  if (window.staticShieldFirebase) {
+    return Promise.resolve(window.staticShieldFirebase);
+  }
+
+  if (window.staticShieldFirebaseError) {
+    return Promise.reject(
+      new Error("Unable to initialize Firebase. Please refresh the page and try again.")
+    );
+  }
+
+  return new Promise((resolve, reject) => {
+    let timeoutId;
+
+    const cleanup = () => {
+      window.removeEventListener("staticshield-firebase-ready", onReady);
+      window.removeEventListener("staticshield-firebase-error", onError);
+      clearTimeout(timeoutId);
+    };
+
+    const onReady = () => {
+      cleanup();
+      if (window.staticShieldFirebase) {
+        resolve(window.staticShieldFirebase);
+      } else {
+        reject(new Error("Firebase initialization did not complete. Please refresh and try again."));
+      }
+    };
+
+    const onError = () => {
+      cleanup();
+      reject(new Error("Unable to initialize Firebase. Please check your connection and refresh the page."));
+    };
+
+    window.addEventListener("staticshield-firebase-ready", onReady, { once: true });
+    window.addEventListener("staticshield-firebase-error", onError, { once: true });
+
+    timeoutId = setTimeout(() => {
+      cleanup();
+      reject(new Error("Firebase is taking too long to respond. Please check your connection and try again."));
+    }, timeoutMs);
+
+    // Check again after registering listeners to avoid missing an event
+    // dispatched between the first check and listener registration.
+    if (window.staticShieldFirebase) onReady();
+    else if (window.staticShieldFirebaseError) onError();
+  });
+}
+
+
 function loadHistory() {
   try {
     return JSON.parse(localStorage.getItem(DB_KEY) || "[]");
@@ -257,6 +345,14 @@ function setupScanner() {
       return;
     }
 
+    // Do not begin an upload when the browser is already offline.
+    if (!navigator.onLine) {
+      status.dataset.state = "error";
+      status.textContent =
+        "No internet connection. Please check your network and try again.";
+      return;
+    }
+
     scanBtn.disabled = true;
     scanBtn.textContent = "Uploading...";
     scanBtn.setAttribute("aria-busy", "true");
@@ -272,46 +368,8 @@ function setupScanner() {
     analysisPanel.classList.remove("hidden");
 
     try {
-      // Wait until Firebase has initialized.
-      const firebase = await new Promise((resolve, reject) => {
-        if (window.staticShieldFirebase) {
-          resolve(window.staticShieldFirebase);
-          return;
-        }
-
-        const onReady = () => {
-          cleanup();
-          resolve(window.staticShieldFirebase);
-        };
-
-        const onError = () => {
-          cleanup();
-          reject(new Error("Firebase initialization failed."));
-        };
-
-        const cleanup = () => {
-          window.removeEventListener(
-            "staticshield-firebase-ready",
-            onReady
-          );
-          window.removeEventListener(
-            "staticshield-firebase-error",
-            onError
-          );
-        };
-
-        window.addEventListener(
-          "staticshield-firebase-ready",
-          onReady,
-          { once: true }
-        );
-
-        window.addEventListener(
-          "staticshield-firebase-error",
-          onError,
-          { once: true }
-        );
-      });
+      // Wait for Firebase initialization, including failures that happened earlier.
+      const firebase = await waitForFirebase();
 
       const user = firebase.auth.currentUser || firebase.user;
 
@@ -349,6 +407,35 @@ function setupScanner() {
           }
         );
 
+        let settled = false;
+
+        const cleanup = () => {
+          window.removeEventListener("offline", handleOffline);
+        };
+
+        const finish = (callback, value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          callback(value);
+        };
+
+        const handleOffline = () => {
+          // Cancel the resumable upload so the UI can return to the retry state.
+          uploadTask.cancel();
+          finish(
+            reject,
+            new Error("No internet connection. The file upload was interrupted. Please reconnect and try again.")
+          );
+        };
+
+        window.addEventListener("offline", handleOffline, { once: true });
+
+        if (!navigator.onLine) {
+          handleOffline();
+          return;
+        }
+
         uploadTask.on(
           "state_changed",
 
@@ -366,9 +453,9 @@ function setupScanner() {
             );
           },
 
-          error => reject(error),
+          error => finish(reject, error),
 
-          () => resolve()
+          () => finish(resolve)
         );
       });
 
@@ -384,22 +471,49 @@ function setupScanner() {
       const idToken = await user.getIdToken();
 
       // Send only the Storage path to Cloud Run.
-      const response = await fetch("/api/scan", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${idToken}`
-        },
-        body: JSON.stringify({
-          storagePath,
-          fileName: selectedFile.name
-        })
-      });
+      // Stop waiting if the API cannot respond within two minutes.
+      const controller = new AbortController();
+      const scanTimeout = setTimeout(() => controller.abort(), 120000);
 
-      const result = await response.json();
+      let response;
+
+      try {
+        response = await fetch("/api/scan", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${idToken}`
+          },
+          body: JSON.stringify({
+            storagePath,
+            fileName: selectedFile.name
+          }),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(scanTimeout);
+      }
+
+      let result;
+
+      try {
+        result = await response.json();
+      } catch {
+        throw new Error(
+          "The scanning server returned an invalid response. Please try again later."
+        );
+      }
 
       if (!response.ok) {
-        throw new Error(result.error || "Analysis failed.");
+        if (response.status >= 500) {
+          throw new Error(
+            "The scanning service is temporarily unavailable. Please try again later."
+          );
+        }
+
+        throw new Error(
+          result.error || "Unable to analyse the uploaded file."
+        );
       }
 
       await showProgress(
@@ -430,8 +544,7 @@ function setupScanner() {
       scanForm.classList.remove("hidden");
 
       status.dataset.state = "error";
-      status.textContent =
-        error.message || "Unable to analyze file.";
+      status.textContent = getFriendlyError(error);
 
       scanBtn.disabled = false;
       scanBtn.textContent = "Analyze file";

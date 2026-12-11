@@ -1,4 +1,3 @@
-
 import {
   initializeApp
 } from "https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js";
@@ -32,6 +31,10 @@ const storage = getStorage(app);
 
 async function initializeFirebase() {
   try {
+    if (!navigator.onLine) {
+      throw new Error("The browser is offline.");
+    }
+
     const user = auth.currentUser ||
       (await signInAnonymously(auth)).user;
 
@@ -44,6 +47,9 @@ async function initializeFirebase() {
       uploadBytesResumable
     };
 
+    // Clear any previous initialization error.
+    window.staticShieldFirebaseError = false;
+
     console.log("Firebase initialized successfully.");
     console.log("Anonymous user:", user.uid);
 
@@ -54,6 +60,8 @@ async function initializeFirebase() {
   } catch (error) {
     console.error("Firebase initialization failed:", error);
 
+    window.staticShieldFirebaseError = true;
+
     window.dispatchEvent(
       new Event("staticshield-firebase-error")
     );
@@ -61,3 +69,12 @@ async function initializeFirebase() {
 }
 
 initializeFirebase();
+
+// If the page starts offline, retry Firebase initialization when the
+// browser reports that connectivity has returned.
+window.addEventListener("online", () => {
+  if (!window.staticShieldFirebase) {
+    window.staticShieldFirebaseError = false;
+    initializeFirebase();
+  }
+});
